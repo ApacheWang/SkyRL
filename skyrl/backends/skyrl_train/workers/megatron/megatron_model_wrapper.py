@@ -44,6 +44,10 @@ from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
     recover_canonical_layout,
 )
 from skyrl.backends.skyrl_train.mtp.adapter import project_mtp_hidden_to_logits
+from skyrl.backends.skyrl_train.mtp.draft_loss import (
+    mtp_draft_token_counts,
+    mtp_hard_label_draft_loss,
+)
 from skyrl.backends.skyrl_train.mtp.hidden_capture import (
     maybe_capture_mtp_hidden,
     native_mtp_disabled,
@@ -76,9 +80,17 @@ from skyrl.backends.skyrl_train.workers.worker_utils import (
     compute_minibatch_rollout_logprob_diff_metrics,
 )
 from skyrl.train.config import TrainerConfig
+from skyrl.train.config.config import MTPLossType
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
 
 _MTP_STUDENT_LOGITS_KEY = "mtp_student_logits"
+_MTP_STUDENT_HIDDEN_KEY = "mtp_student_hidden"
+# loss_func runs on the last pipeline stage, which holds the MTP block, so the heads' outputs are there whenever
+# MTP trains; without them the draft loss would silently drop out.
+_MTP_OUTPUTS_MISSING = (
+    "the MTP block's outputs were not captured on the last pipeline stage (its forward was skipped or the "
+    "capture hook did not fire)"
+)
 
 
 class MegatronModelWrapper:
@@ -268,8 +280,8 @@ class MegatronModelWrapper:
                 f"packed sample; got {model_cls}. Set trainer.remove_microbatch_padding=false."
             )
         # CP needs packing (validate_megatron_cfg), so the check above also limits VLM CP to models that
-        # apply the CP split themselves (shard_for_cp=False below relies on it). MTP with CP is refused in
-        # validate_megatron_cfg too.
+        # apply the CP split themselves (shard_for_cp=False below relies on it). validate_megatron_cfg also
+        # refuses the distribution MTP loss with CP.
         assert (
             mpu.get_tensor_model_parallel_world_size() == 1 or self.cfg.policy.sequence_parallel_size == 1
         ), "VLM + sequence parallelism unsupported"
@@ -285,13 +297,16 @@ class MegatronModelWrapper:
             shard_for_cp=not self.model_owns_vlm_packing,
         )
 
-    def _features(self, *, block_sparse: bool = False, mtp: bool = False) -> MicrobatchFeatures:
+    def _features(
+        self, *, block_sparse: bool = False, mtp: bool = False, mtp_hard_label: bool = False
+    ) -> MicrobatchFeatures:
         """The training features ``build_rank_microbatch`` lays a microbatch out for."""
         return MicrobatchFeatures(
             packed=self.remove_microbatch_padding,
             sample_support=self.cfg.algorithm.enable_sample_support_replay,
             block_sparse=block_sparse,
             mtp=mtp,
+            mtp_hard_label=mtp_hard_label,
             fp8_enabled=self.fp8_enabled,
             fp8_recipe=self.fp8_recipe,
             seq_align=self._seq_align,
@@ -538,6 +553,23 @@ class MegatronModelWrapper:
         mtp_loss_weight = float(mcfg.mtp_loss_weight)
         mtp_loss_chunk_size = mcfg.mtp_loss_chunk_size
         mtp_loss_topk = mcfg.mtp_loss_topk
+        # "hard_label": cross-entropy on the generated tokens through the packed / CP / fused-LM-head log-prob
+        # path, so it runs under CP, PP and the fused LM head; "distribution" needs the full main logits.
+        # validate_megatron_cfg enforces each loss type's limits before model load.
+        mtp_hard_label = mtp_enabled and mcfg.mtp_loss_type == MTPLossType.HARD_LABEL
+        # The hard-label draft loss is a token mean over the step's scored action tokens (every microbatch and DP
+        # rank; one call is one optimizer step), as the policy loss's reduction is: each microbatch scores its share
+        # against these per-depth counts. The distribution loss uses the step normalization (num_mtp_tokens).
+        mtp_token_counts = (
+            mtp_draft_token_counts(
+                micro_batches,
+                int(model_config.mtp_num_layers),
+                loss_type=MTPLossType.HARD_LABEL,
+                packed=self.remove_microbatch_padding,
+            )
+            if mtp_hard_label
+            else None
+        )
 
         if mtp_enabled:
             # The decoupled draft training records the MTP block's inputs with a forward pre-hook
@@ -764,12 +796,47 @@ class MegatronModelWrapper:
                 **score_centering_kwargs,
             )
 
-            # Decoupled MTP / draft loss: soft-CE distillation of the detached-input MTP head against
-            # the policy's own next-token distribution (full-vocab, or top-k when mtp_loss_topk is
-            # set). Each depth's masked sum is normalized over the whole optimizer step, like entropy.
+            # Decoupled MTP / draft loss: hard-label CE on the generated tokens, or soft-CE distillation of
+            # the detached-input MTP head against the policy's own next-token distribution (full-vocab, or
+            # top-k when mtp_loss_topk is set). Each depth's masked sum is normalized over the whole optimizer
+            # step: hard-label by the step's scored action tokens (mtp_draft_token_counts), distribution by
+            # normalization.num_mtp_tokens, like entropy.
             draft_loss = None
-            student_logits_list = state.get(_MTP_STUDENT_LOGITS_KEY)
-            if mtp_enabled and student_logits_list:
+            if mtp_hard_label:
+                # forward_step stores the heads' hidden states for the fused LM head, their logits otherwise.
+                student_outputs = state.pop(
+                    _MTP_STUDENT_HIDDEN_KEY if self._fused_lm_head else _MTP_STUDENT_LOGITS_KEY, None
+                )
+                assert student_outputs, (
+                    "MTP training is on but loss_func got no MTP head outputs for the hard-label draft loss: "
+                    f"{_MTP_OUTPUTS_MISSING}."
+                )
+                draft_loss = mtp_hard_label_draft_loss(
+                    student_outputs,
+                    fused=self._fused_lm_head,
+                    lm_head_weight=state.get("lm_head_weight"),
+                    sequences=loss_inputs.sequences,
+                    seq_len=loss_inputs.seq_len,
+                    attention_mask=loss_inputs.attention_mask,
+                    sub_seq_lengths=loss_inputs.sub_seq_lengths,
+                    num_actions=num_actions,
+                    loss_mask=loss_mask,
+                    cu_seqlens_padded=loss_inputs.cu_seqlens_padded,
+                    packed_sequences=loss_inputs.mtp_packed_sequences,
+                    tp_grp=tp_grp,
+                    tp_rank=tp_rank,
+                    chunk_size=mtp_loss_chunk_size,
+                    fused_backend=self._fused_lm_head_backend,
+                    token_counts=mtp_token_counts,
+                    softcap=self._logit_softcap,
+                )
+                student_outputs = None
+            elif mtp_enabled:
+                student_logits_list = state.get(_MTP_STUDENT_LOGITS_KEY)
+                assert student_logits_list, (
+                    "MTP training is on but loss_func got no MTP head logits for the distribution draft loss: "
+                    f"{_MTP_OUTPUTS_MISSING}."
+                )
                 # Under THD sample packing the teacher (logits) and student logits are packed
                 # ([1, T, vocab]); use the matching packed real-token mask + segment boundaries so the
                 # MTP roll/mask respect sub-sequence boundaries (see shift_mask_for_mtp). Otherwise the
@@ -949,6 +1016,9 @@ class MegatronModelWrapper:
             # Policy losses are pre-scaled to achieve the correct loss_reduction
             # when summing across the entire minibatch (see `apply_loss_reduction_to_advantages_minibatch`).
             loss = (policy_loss + kl_loss_term - entropy_loss_term) * grad_sum_correction_factor
+            # The decoupled MTP/draft loss is normalized over the optimizer step too, so it is scaled like the
+            # policy loss. Its gradient only reaches the MTP-head parameters: the trunk hidden states, the
+            # re-embedding, the output weight and the teacher distribution are all detached.
             if draft_loss is not None:
                 loss = loss + mtp_loss_weight * draft_loss * grad_sum_correction_factor
             unscaled_loss = loss / grad_sum_correction_factor
@@ -999,7 +1069,9 @@ class MegatronModelWrapper:
             #
             # Microbatches are held on the host; derive this rank's share there and upload it
             # in one copy just before its forward step.
-            features = self._features(block_sparse=self._fused_lm_head_block_sparse, mtp=mtp_enabled)
+            features = self._features(
+                block_sparse=self._fused_lm_head_block_sparse, mtp=mtp_enabled, mtp_hard_label=mtp_hard_label
+            )
             microbatch = build_rank_microbatch(next(batch_iter), self._rank_view(model), features).to(
                 torch.cuda.current_device()
             )
@@ -1013,28 +1085,6 @@ class MegatronModelWrapper:
             # matching as soon as sequence lengths differ.
             if microbatch.replay_routes is not None:
                 install_replay_forward(microbatch.replay_routes)
-
-            # The decoupled MTP teacher/label rolls are context-parallel-unaware (a plain global
-            # torch.roll, both here and in the packed path), so MTP draft training requires CP=1.
-            # CP>1 would need the cross-rank boundary exchange that megatron's roll_tensor implements.
-            if mtp_enabled:
-                assert mpu.get_context_parallel_world_size() == 1, (
-                    "MTP/draft training does not support context parallelism "
-                    "(context_parallel_size > 1): the teacher/label roll is CP-unaware."
-                )
-                # NOTE (Alex): PP not supported yet -- the MTP block runs on the last stage, but the
-                # ids it re-embeds are only laid out for the first stage.
-                assert (
-                    mpu.get_pipeline_model_parallel_world_size() == 1
-                ), "MTP/draft training does not support pipeline parallelism (pipeline_model_parallel_size > 1)."
-                # The fused LM-head path never materializes the main logits (its output_processor
-                # returns decoder hidden states), but the draft loss distills against exactly those
-                # logits as its teacher -- so the two cannot run together.
-                assert not self._fused_lm_head, (
-                    "MTP draft training is not supported with fused_lm_head_logprob=True: the fused "
-                    "path skips the output-layer matmul, so there are no main logits to use as the "
-                    "draft teacher. Disable one of them."
-                )
 
             # Run the policy forward; when MTP is active a pre-hook records the MTP block's arguments.
             state: dict = {}
@@ -1080,7 +1130,19 @@ class MegatronModelWrapper:
 
             # Project the MTP hidden states through the shared output layer so loss_func can score the
             # draft loss, in the teacher's layout.
-            if student_hidden is not None:
+            if student_hidden is not None and mtp_hard_label and self._fused_lm_head:
+                # The hard-label loss scores the heads' hidden states through the fused LM-head log-prob op
+                # (the output weight is detached there). The policy's output processor gathers the
+                # sequence-parallel shards, maps [seq, batch, hidden] -> [batch, seq, hidden] (packed
+                # [1, T, H] or de-padded) and reduces the input grad across TP, as for the decoder output.
+                student_hidden = [
+                    fused_lm_head_output_processor(hidden_states=h, output_layer=student_model.output_layer)
+                    for h in student_hidden
+                ]
+                if recover:
+                    student_hidden = [recover_canonical_layout(h, microbatch.loss_inputs) for h in student_hidden]
+                state[_MTP_STUDENT_HIDDEN_KEY] = student_hidden
+            elif student_hidden is not None:
                 student_logits = project_mtp_hidden_to_logits(student_hidden, student_model)
                 if recover:
                     student_logits = [recover_canonical_layout(sl, microbatch.loss_inputs) for sl in student_logits]

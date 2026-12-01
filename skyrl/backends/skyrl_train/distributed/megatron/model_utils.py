@@ -690,6 +690,7 @@ def from_parallel_logits_to_logprobs_packed_sequences(
     attention_mask: Optional[torch.Tensor] = None,
     sub_seq_lengths: Optional[list[list[int]]] = None,
     targets_rolled: bool = False,
+    target_shift: int = 1,
 ) -> torch.Tensor:
     """Get log probabilities from TP sharded vocab logits for packed sequences.
 
@@ -718,6 +719,10 @@ def from_parallel_logits_to_logprobs_packed_sequences(
             scattered back to the row offsets used by ``PackedDataCollator``.
         targets_rolled (bool, optional): ``target`` is already this CP rank's ``[1, T // CP]`` next-token
             targets, as built by :func:`packed_rolled_targets`.
+        target_shift (int, optional): Position ``t`` scores the token ``target_shift`` positions ahead within
+            its sequence. ``1`` is next-token log-probs; an MTP head at depth ``d`` (0-based) uses ``d + 2``.
+            The last ``target_shift`` positions of each sequence wrap around and must be masked by the caller.
+            Not used with ``targets_rolled``, whose targets are already shifted.
 
     Returns:
         torch.Tensor: Unpacked log probabilities tensor with shape [batch_size, unpacked_seqlen-1].
@@ -735,7 +740,13 @@ def from_parallel_logits_to_logprobs_packed_sequences(
         attention_mask = attention_mask.to(torch.bool)
 
     cu_seqlens_padded = cu_seqlens_padded.to(torch.long)
-    rolled_targets = target if targets_rolled else packed_rolled_targets(target, cu_seqlens_padded, cp_size, cp_rank)
+    if targets_rolled and target_shift != 1:
+        raise ValueError("target_shift applies to unrolled targets; rolled targets are already shifted")
+    rolled_targets = (
+        target
+        if targets_rolled
+        else packed_rolled_targets(target, cu_seqlens_padded, cp_size, cp_rank, target_shift=target_shift)
+    )
 
     # Add batch dimension back for DistributedLogprob
     rolled_targets = rolled_targets.unsqueeze(0)
@@ -975,9 +986,10 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
     return_entropy: bool = False,
     entropy_requires_grad: bool = False,
     softcap: Optional[float] = None,
+    target_shift: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fused-LM-head variant of
-    :func:`from_parallel_logits_to_logprobs_packed_sequences`.
+    :func:`from_parallel_logits_to_logprobs_packed_sequences` (``target_shift`` as there).
 
     Identical packed-sequence / CP / scatter-back logic, but the output
     projection is fused into the chunked logprob op (``hidden`` [1, T//CP, H] +
@@ -1003,7 +1015,13 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
         attention_mask = attention_mask.to(torch.bool)
 
     cu_seqlens_padded = cu_seqlens_padded.to(torch.long)
-    rolled_targets = target if targets_rolled else packed_rolled_targets(target, cu_seqlens_padded, cp_size, cp_rank)
+    if targets_rolled and target_shift != 1:
+        raise ValueError("target_shift applies to unrolled targets; rolled targets are already shifted")
+    rolled_targets = (
+        target
+        if targets_rolled
+        else packed_rolled_targets(target, cu_seqlens_padded, cp_size, cp_rank, target_shift=target_shift)
+    )
 
     if active_mask is not None:
         if cp_size > 1 and not targets_rolled:
@@ -1101,15 +1119,17 @@ def packed_cp_local_values(
 
 
 def packed_rolled_targets(
-    target: torch.Tensor, cu_seqlens_padded: torch.Tensor, cp_size: int, cp_rank: int
+    target: torch.Tensor, cu_seqlens_padded: torch.Tensor, cp_size: int, cp_rank: int, target_shift: int = 1
 ) -> torch.Tensor:
-    """Roll each packed segment one token ahead into next-token targets and select this CP rank's rows.
-    Offset ``o`` of a segment of padded length ``n`` gets the segment's token at ``(o + 1) % n``; the caller
-    masks the labels past a segment's last real token."""
+    """Roll each packed segment ``target_shift`` tokens ahead into targets and select this CP rank's rows.
+    Offset ``o`` of a segment of padded length ``n`` gets the segment's token at ``(o + target_shift) % n``.
+    ``1`` gives next-token targets; an MTP head at depth ``d`` (0-based) uses ``d + 2``. Labels past a
+    segment's last real token are padding or wrap to its start; the caller masks them (for the MTP heads,
+    mtp_action_aligned drops columns >= seq - target_shift, and loss_mask is 0 on padded actions)."""
     cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
         cu_seqlens_padded, target.shape[0], target.device
     )
-    next_offsets = torch.remainder(seq_offsets + 1, seq_lens_padded[seq_indices])
+    next_offsets = torch.remainder(seq_offsets + target_shift, seq_lens_padded[seq_indices])
     rolled = target[cu_seqlens_padded[seq_indices] + next_offsets]
     return packed_cp_local_values(rolled, cu_seqlens_padded, cp_size, cp_rank)
 

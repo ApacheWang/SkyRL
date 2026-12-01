@@ -118,6 +118,8 @@ class MicrobatchFeatures:
     sample_support: bool = False
     block_sparse: bool = False
     mtp: bool = False
+    # The MTP draft loss is the hard-label one, which scores the heads against the token ids.
+    mtp_hard_label: bool = False
     # FP8 GEMMs need the token dimension padded further.
     fp8_enabled: bool = False
     fp8_recipe: Optional[str] = None
@@ -276,8 +278,12 @@ class LossInputs(LossTensors):
     # Unpacked: flat source and destination rows and per-row counts that restore
     # ``[batch, S', ...]`` model outputs to canonical ``[batch, S, ...]``.
     recover: Optional[tuple[torch.Tensor, torch.Tensor, list[int]]] = None
-    # Packed MTP: the ``[1, T]`` real-token mask of real rows, which masks cross-segment draft targets.
+    # Packed MTP, distribution loss: the ``[1, T]`` real-token mask of real rows, which masks
+    # cross-segment draft targets.
     mtp_packed_mask: Optional[torch.Tensor] = None
+    # Packed MTP, hard-label loss: the full ``[1, T]`` packed token ids before CP sharding. Each depth
+    # rolls them by its own shift, so its targets are right across CP chunk boundaries.
+    mtp_packed_sequences: Optional[torch.Tensor] = None
     sample_support: Optional[PreparedSampleSupport] = None
     # Block-sparse fused LM head: the positions whose next token is trained, in the logits' layout.
     active_mask: Optional[torch.Tensor] = None
@@ -431,8 +437,11 @@ def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: Microb
     )
     # The loss reads CP-local outputs either way; only the model's inputs skip the split.
     input_layout = layout if not features.packed or view.shard_for_cp else layout.full()
-    # The first stage embeds the ids; VLMs merge vision features on every stage.
-    input_ids = input_layout.place(sequences, 0) if view.is_first_stage or view.is_vlm else sequences
+    # The first stage embeds the ids, and under MTP the last stage too: its MTP block re-embeds the
+    # (rolled) token ids and positions.
+    stage_embeds_ids = view.is_first_stage or (features.mtp and view.is_last_stage)
+    # VLMs merge vision features on every stage.
+    input_ids = input_layout.place(sequences, 0) if stage_embeds_ids or view.is_vlm else sequences
     packed_seq_params = packed_seq_params_for(layout) if features.packed else None
     if features.packed:
         model_attention_mask = None
@@ -440,7 +449,7 @@ def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: Microb
         # but the native MTP block rolls and re-embeds them per depth, so it needs them packed.
         model_position_ids = None
         if features.mtp:
-            model_position_ids = input_layout.place(position_ids, 0) if view.is_first_stage else position_ids
+            model_position_ids = input_layout.place(position_ids, 0) if stage_embeds_ids else position_ids
     else:
         model_attention_mask = ~layout.padding_mask
         # Qwen-style VLMs recompute 3D mRoPE positions internally from
@@ -501,11 +510,13 @@ def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: Microb
         loss_inputs.cu_seqlens_padded = packed_seq_params.cu_seqlens_q_padded
         if sample_support is None:
             loss_inputs.packed_targets = layout.place(sequences, 0, next_token=True)
-        if features.mtp:
+        if features.mtp_hard_label:
+            loss_inputs.mtp_packed_sequences = layout.full().place(sequences, 0)
+        elif features.mtp:
             real_tokens = attention_mask & loss_inputs.real_sample_mask.to(torch.bool)[:, None]
             loss_inputs.mtp_packed_mask = layout.place(real_tokens.to(torch.float32), 0.0)
     else:
-        if sample_support is None:
+        if sample_support is None or features.mtp_hard_label:
             loss_inputs.sequences = sequences
         loss_inputs.recover = layout.recover()
     return RankMicrobatch(model_inputs=model_inputs, replay_routes=replay_routes, loss_inputs=loss_inputs)

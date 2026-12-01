@@ -325,6 +325,59 @@ def test_packed_mtp_gets_packed_positions_and_the_real_rows_token_mask():
     assert torch.equal(positions[mask.bool()], host.position_ids[real])
 
 
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize(
+    "is_first_stage,is_last_stage,mtp,placed",
+    [(True, False, False, True), (False, True, False, False), (False, True, True, True), (False, False, True, False)],
+)
+def test_the_last_pipeline_stage_lays_out_token_ids_for_the_mtp_block(
+    packed, is_first_stage, is_last_stage, mtp, placed
+):
+    """The first stage embeds the ids, and under MTP the last stage too: its MTP block re-embeds them."""
+    host = _host()
+    host.loss.real_sample_mask = torch.ones(host.batch_size, dtype=torch.bool)
+    view = _view(packed=packed, is_first_stage=is_first_stage, is_last_stage=is_last_stage, mtp=mtp)
+    reference = build_rank_microbatch(host, *_view(packed=packed, mtp=True)).model_inputs
+    model_inputs = build_rank_microbatch(host, *view).model_inputs
+    if placed:
+        assert torch.equal(model_inputs.input_ids, reference.input_ids)
+    else:
+        assert model_inputs.input_ids is host.sequences
+    if mtp and packed:
+        expected = reference.position_ids if placed else host.position_ids
+        assert torch.equal(model_inputs.position_ids, expected)
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_packed_hard_label_mtp_gets_the_full_packed_token_ids(cp_size):
+    """Each MTP depth rolls the ids by its own shift, so every CP rank gets the stream before CP sharding."""
+    host = _host()
+    full = build_rank_microbatch(host, *_view()).model_inputs.input_ids
+    for cp_rank in range(cp_size):
+        view = _view(cp_size=cp_size, cp_rank=cp_rank, mtp=True, mtp_hard_label=True)
+        loss_inputs = build_rank_microbatch(host, *view).loss_inputs
+        cu = loss_inputs.cu_seqlens_padded.tolist()
+        expected = torch.zeros(1, cu[-1], dtype=host.sequences.dtype)
+        for row, start in enumerate(cu[:-1]):
+            tokens = host.sequences[row][host.attention_mask[row].bool()]
+            expected[0, start : start + tokens.numel()] = tokens
+        assert torch.equal(loss_inputs.mtp_packed_sequences, expected)
+        # The distribution loss's mask is not built for the hard-label loss.
+        assert loss_inputs.mtp_packed_mask is None
+    if cp_size == 1:
+        assert torch.equal(expected, full)
+
+
+def test_unpacked_hard_label_mtp_keeps_the_token_ids_under_sample_support_replay():
+    host = _host(ssr=True)
+    plain = build_rank_microbatch(host, *_view(packed=False, sample_support=True)).loss_inputs
+    hard = build_rank_microbatch(
+        host, *_view(packed=False, sample_support=True, mtp=True, mtp_hard_label=True)
+    ).loss_inputs
+    assert plain.sequences is None
+    assert hard.sequences is host.sequences
+
+
 @pytest.mark.parametrize("implicit", [True, False])
 def test_dsv4_hybrid_attention_gets_no_explicit_mask(implicit):
     """DSV4's hybrid attention builds its causal mask itself; other unpacked models get TE's padding mask."""
