@@ -16,14 +16,10 @@ def test_tensor_batch_repeat_and_repeat_interleave_preserve_2d_shapes():
 
     rep = batch.repeat(2)
     assert rep.batch_size == 4
-    assert torch.equal(
-        rep["sequences"], torch.tensor([[1, 2, 3], [4, 5, 6], [1, 2, 3], [4, 5, 6]])
-    )
+    assert torch.equal(rep["sequences"], torch.tensor([[1, 2, 3], [4, 5, 6], [1, 2, 3], [4, 5, 6]]))
     assert torch.equal(rep["scores"], torch.tensor([10.0, 20.0, 10.0, 20.0]))
 
     ri = batch.repeat_interleave(2)
     assert ri.batch_size == 4
-    assert torch.equal(
-        ri["sequences"], torch.tensor([[1, 2, 3], [1, 2, 3], [4, 5, 6], [4, 5, 6]])
-    )
+    assert torch.equal(ri["sequences"], torch.tensor([[1, 2, 3], [1, 2, 3], [4, 5, 6], [4, 5, 6]]))
     assert torch.equal(ri["scores"], torch.tensor([10.0, 10.0, 20.0, 20.0]))
