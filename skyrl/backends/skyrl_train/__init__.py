@@ -11,8 +11,8 @@ from skyrl.backends.skyrl_train.patches.flash_mla.preload import (  # noqa: E402
 
 preload_flash_mla()
 
-# Must precede the first cuDNN op, so cuDNN's sublibraries come from torch's wheel rather than
-# an older cuDNN on LD_LIBRARY_PATH (see the module docstring).
+# Must precede the first transformer_engine import, so TE finds the cuDNN wheel under
+# `uv run --with` (see the module docstring).
 from skyrl.backends.skyrl_train.patches.cudnn.preload import preload_cudnn  # noqa: E402
 
 preload_cudnn()
