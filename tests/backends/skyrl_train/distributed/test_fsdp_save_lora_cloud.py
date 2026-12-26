@@ -22,9 +22,7 @@ def _make_strategy(is_rank_0: bool = True):
 
 
 def _make_model():
-    config = LoraConfig(
-        task_type=TaskType.CAUSAL_LM, r=8, target_modules=["q_proj", "v_proj"]
-    )
+    config = LoraConfig(task_type=TaskType.CAUSAL_LM, r=8, target_modules=["q_proj", "v_proj"])
     return SimpleNamespace(peft_config={"default": config})
 
 
