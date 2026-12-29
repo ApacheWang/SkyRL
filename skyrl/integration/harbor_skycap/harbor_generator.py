@@ -231,6 +231,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         output = compose(
             outcomes,
             overlong_filtering=self.generator_cfg.apply_overlong_filtering,
+            mask_groups=phase != "eval",
             timeout_mask_instance_fraction=self.generator_cfg.timeout_mask_instance_fraction,
             top_k=self.generator_cfg.sampling_params.top_k,
             sample_support=getattr(self.generator_cfg.inference_engine, "enable_return_sample_support_set", False),
@@ -333,7 +334,9 @@ class HarborSkycapGenerator(GeneratorInterface):
                 self._rate_limiter,
                 self.pool.trajectory(self._salted(meta), paths=self.train_paths) as trajectory,
             ):
-                config = self._trial_config(prompt, self._agent_url(trajectory), trajectory.api_key)
+                config = self._trial_config(
+                    prompt, self._agent_url(trajectory), trajectory.api_key, phase=phase, step=step
+                )
                 results = await (await Trial.create(TrialConfig.model_validate(config))).run()
 
                 attempts.record(results)
@@ -409,10 +412,19 @@ class HarborSkycapGenerator(GeneratorInterface):
         prompt: ConversationType,
         base_url: str,
         api_key: Optional[str] = None,
+        *,
+        phase: str = "train",
+        step: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """The trial's Harbor config. ``api_key`` is the trajectory's own key (``skycap.require_api_key``)."""
+        """The trial's Harbor config. ``api_key`` is the trajectory's own key (``skycap.require_api_key``).
+
+        The trial's directory goes under ``<trials_dir>/<phase>/global_step_<step>/``, so a step's eval trials can
+        be read apart from its training trials.
+        """
         config = deepcopy(self._template)
         config["task"] = {"path": prompt}
+        if config.get("trials_dir"):
+            config["trials_dir"] = os.path.join(str(config["trials_dir"]), trials_subdir(phase, step))
         key = api_key or PLACEHOLDER_API_KEY
         if self._in_sandbox:
             # Installed agents read their endpoint and key from the sandbox's environment, not from agent kwargs.
@@ -430,6 +442,11 @@ class HarborSkycapGenerator(GeneratorInterface):
         # Terminus-2 takes `api_base` itself but passes a key only through `llm_kwargs`.
         llm_kwargs["api_key"] = key
         return config
+
+
+def trials_subdir(phase: str, step: Optional[int]) -> str:
+    """Where under ``trials_dir`` a trial of ``phase`` at ``step`` goes; eval-only runs have no step."""
+    return os.path.join(phase, f"global_step_{step}") if step is not None else phase
 
 
 def runs_in_sandbox(agent: Dict[str, Any]) -> bool:
