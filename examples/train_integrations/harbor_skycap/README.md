@@ -124,6 +124,44 @@ generator stops the run instead of taking zero-gradient steps. Each trial's
 `harbor_trial_config.trials_dir` say why. `skycap.check_first_batch=false`
 skips the check, e.g. for an agent that never calls the model.
 
+## Ray sandboxes
+
+`run_codecontests.sh` with `SANDBOX=ray` needs no provider account. It runs each
+trial in a gVisor sandbox on the run's own Ray cluster, through
+`skyrl.integration.ray_sandbox`. The node needs Ray >= 2.61 and the tools in
+[Ray's sandbox docs](https://docs.ray.io/en/latest/core/sandboxes.html);
+`docker/Dockerfile.ray-sandbox` builds such a node image. Every task runs in one
+prebuilt image (`RAY_SANDBOX_IMAGE`), and each sandbox reserves `RAY_SANDBOX_CPUS`
+of the node's CPUs.
+
+To run the sandboxes on CPU nodes next to a GPU node, start each CPU node with
+`ray start --address=<head> --resources='{"sandbox": 1000}'` and the GPU node with
+`--resources='{"trainer": 1}'`. Then join that cluster and request those resources:
+
+```bash
+RAY_ADDRESS=auto SANDBOX=ray bash examples/train_integrations/harbor_skycap/run_codecontests.sh \
+  harbor_trial_config.environment.kwargs.resources.sandbox=0.001 \
+  controller_resources.trainer=0.001
+```
+
+`controller_resources` keeps the training controller and the skycap servers on the
+GPU node. Without it, Ray can place them on a CPU node.
+
+The training controller reads the tasks and writes the run's files, so it must see
+the paths that the script prepares. Run the script on the GPU node, or set
+`DATA_ROOT` and `OUTPUT_ROOT` to storage that the nodes share. The sandbox nodes don't
+need these files.
+
+A Ray sandbox with network reaches the public internet only, not the cluster.
+For an installed agent, expose skycap at the node's address and add skycap's
+ports there to the sandbox's allowlist. `internet` means public addresses only.
+Server `i` listens on port `11500 + i`, so this is for two servers:
+
+```bash
+  skycap.exposure.type=external_host skycap.exposure.kwargs.host=$NODE_IP \
+  "harbor_trial_config.environment.kwargs.cidr_allowlist=[internet,$NODE_IP:11500-11501]"
+```
+
 ## Fully-async training
 
 `trainer.fully_async.enabled=true` trains with SkyRL's fully-async trainer

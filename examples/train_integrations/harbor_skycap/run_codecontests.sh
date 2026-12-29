@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Harbor training on CodeContests, sandboxed on Daytona or Modal, through skycap or through
+# Harbor training on CodeContests, sandboxed on Daytona, Modal or Ray, through skycap or through
 # the sibling `harbor` integration (the baseline), to compare the two.
 #
 #   bash examples/train_integrations/harbor_skycap/run_codecontests.sh [extra overrides...]
@@ -8,7 +8,7 @@
 # Qwen3-8B, 32k context, 32 prompts x 8 samples per step, GRPO with token-mean loss and TIS,
 # overlong filtering, 8 GPUs colocated with 4 vLLM engines at TP 2. The knobs below scale it down.
 #
-# Does everything: reads the sandbox credentials, prepares the tasks under /tmp/harbor/data
+# Does everything: reads the sandbox credentials, prepares the tasks under $DATA_ROOT
 # (skipped when they are already there), splits them into training and held-out tasks, and
 # trains EPOCHS passes over the training tasks. It evaluates on the held-out tasks before the
 # first step, every EVAL_INTERVAL steps and after the last, checkpoints every CKPT_INTERVAL
@@ -28,8 +28,8 @@
 #   SPLIT_SEED                 the shuffle behind the split (default 0): all tasks sorted and
 #                              shuffled once, the first EVAL_TASKS held out, the next NUM_TASKS
 #                              trained on, so the held-out set doesn't move when NUM_TASKS does
-#   RUN_NAME                   the run's name and directory (default harbor-$GENERATOR-<uuid>, a
-#                              fresh run); the same name again resumes it, on the same split only
+#   RUN_NAME                   the run's name and directory (default harbor-$GENERATOR-$SANDBOX-<uuid>,
+#                              a fresh run); the same name again resumes it, on the same split only
 #   OUTPUT_ROOT                where run directories go (default /mnt/cluster_storage/harbor/runs
 #                              when /mnt/cluster_storage exists, else /tmp/harbor/runs)
 #   CKPT_INTERVAL, MAX_CKPTS   steps between checkpoints and how many to keep (default 5, 5)
@@ -42,7 +42,13 @@
 #                              alone and greedy decoding can't flip on batch-dependent numerics
 #   LOGGER=console|wandb       W&B (project harbor-compare, run named after the experiment) by
 #                              default when a key is found, else the console
-#   SANDBOX=daytona|modal      where Harbor runs each trial's sandbox (default daytona)
+#   SANDBOX=daytona|modal|ray  where Harbor runs each trial's sandbox (default daytona). ray runs
+#                              each one as a gVisor sandbox on this run's own Ray cluster
+#                              (skyrl.integration.ray_sandbox), so the node needs the tools in
+#                              Ray's sandbox docs (docker/Dockerfile.ray-sandbox builds such a node
+#                              image); RAY_SANDBOX_IMAGE is the prebuilt image
+#                              every task runs in (default python:3.12-slim), and
+#                              RAY_SANDBOX_CPUS the CPUs each sandbox reserves (default 0.25)
 #   SANDBOX_CPUS, SANDBOX_MEMORY_MB, SANDBOX_STORAGE_MB   per sandbox (default 1, 1024, 1024), and
 #   AGENT_TIMEOUT_SEC          wall time per trajectory (default 1200). Harbor uses them for every task
 #                              in place of the task's own values; set one to null to use each task's own
@@ -51,6 +57,9 @@
 #                              Qwen3-30B-A3B on 8 GPUs) and MEGATRON_ETP, and OPTIMIZER_OFFLOAD=1
 #                              (the default) keeps the optimizer state on the CPU, which an MoE on
 #                              one node needs: expert parameters aren't sharded across data parallel
+#   DATA_ROOT                  where the prepared tasks go (default /tmp/harbor/data). With RAY_ADDRESS
+#                              set, the training controller must see DATA_ROOT and OUTPUT_ROOT: run this
+#                              script on the controller's node, or put both on shared storage
 #   R3=1                       rollout routing replay for an MoE model: vLLM returns each token's
 #                              routed experts and Megatron replays them (needs STRATEGY=megatron)
 #
@@ -58,7 +67,8 @@
 # exports passes EVAL_TASKS=0 CKPT_INTERVAL=-1 EXPORT_INTERVAL=-1.
 #
 # Needs: the GPUs, and the sandbox's credentials in a file: `DAYTONA_API_KEY=...`
-# (DAYTONA_KEY_FILE) or `MODAL_TOKEN_ID=... MODAL_TOKEN_SECRET=...` (MODAL_KEY_FILE). For W&B,
+# (DAYTONA_KEY_FILE) or `MODAL_TOKEN_ID=... MODAL_TOKEN_SECRET=...` (MODAL_KEY_FILE); ray needs
+# none. For W&B,
 # WANDB_API_KEY, or a file holding `WANDB_API_KEY=...` (WANDB_KEY_FILE).
 set -euo pipefail
 
@@ -75,6 +85,9 @@ SANDBOX_STORAGE_MB="${SANDBOX_STORAGE_MB:-1024}"
 AGENT_TIMEOUT_SEC="${AGENT_TIMEOUT_SEC:-1200}"
 DAYTONA_KEY_FILE="${DAYTONA_KEY_FILE:-$HOME/default/daytona.key}"
 MODAL_KEY_FILE="${MODAL_KEY_FILE:-$HOME/default/model_key.key}"
+# terminus-2 runs tmux in the sandbox and apt-installs it if the image lacks it, which needs network.
+RAY_SANDBOX_IMAGE="${RAY_SANDBOX_IMAGE:-python:3.12-slim}"
+RAY_SANDBOX_CPUS="${RAY_SANDBOX_CPUS:-0.25}"
 WANDB_KEY_FILE="${WANDB_KEY_FILE:-$HOME/default/wandb_key.key}"
 GENERATOR="${GENERATOR:-skycap}"
 MODEL="${MODEL:-Qwen/Qwen3-8B}"
@@ -112,7 +125,7 @@ MEGATRON_ETP="${MEGATRON_ETP:-1}"
 R3="${R3:-0}"
 OPTIMIZER_OFFLOAD="${OPTIMIZER_OFFLOAD:-1}"
 
-DATA_ROOT="/tmp/harbor/data"
+DATA_ROOT="${DATA_ROOT:-/tmp/harbor/data}"
 TASKS_DIR="$DATA_ROOT/$(basename "$DATASET")"
 
 # Cluster storage outlives the node (and, on Anyscale, a workspace restart); /tmp doesn't.
@@ -121,7 +134,7 @@ if [[ -d /mnt/cluster_storage ]]; then
 else
   OUTPUT_ROOT="${OUTPUT_ROOT:-/tmp/harbor/runs}"
 fi
-RUN_NAME="${RUN_NAME:-harbor-$GENERATOR-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')}"
+RUN_NAME="${RUN_NAME:-harbor-$GENERATOR-$SANDBOX-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')}"
 RUN_DIR="$OUTPUT_ROOT/$RUN_NAME"
 
 case "$GENERATOR" in
@@ -196,25 +209,41 @@ fi
 case "$SANDBOX" in
   daytona) KEY_FILE="$DAYTONA_KEY_FILE" ;;
   modal) KEY_FILE="$MODAL_KEY_FILE" ;;
+  ray) KEY_FILE="" ;;
   *)
-    echo "SANDBOX must be daytona or modal, got $SANDBOX" >&2
+    echo "SANDBOX must be daytona, modal or ray, got $SANDBOX" >&2
     exit 1
     ;;
 esac
-if [[ ! -f "$KEY_FILE" ]]; then
-  echo "no $SANDBOX credentials at $KEY_FILE" >&2
-  exit 1
+if [[ -n "$KEY_FILE" ]]; then
+  if [[ ! -f "$KEY_FILE" ]]; then
+    echo "no $SANDBOX credentials at $KEY_FILE" >&2
+    exit 1
+  fi
+  set -a
+  # shellcheck disable=SC1090
+  source "$KEY_FILE"
+  set +a
 fi
-set -a
-# shellcheck disable=SC1090
-source "$KEY_FILE"
-set +a
-if [[ "$SANDBOX" == daytona ]]; then
-  : "${DAYTONA_API_KEY:?$KEY_FILE must set DAYTONA_API_KEY}"
-else
-  : "${MODAL_TOKEN_ID:?$KEY_FILE must set MODAL_TOKEN_ID}"
-  : "${MODAL_TOKEN_SECRET:?$KEY_FILE must set MODAL_TOKEN_SECRET}"
-fi
+case "$SANDBOX" in
+  daytona)
+    : "${DAYTONA_API_KEY:?$KEY_FILE must set DAYTONA_API_KEY}"
+    SANDBOX_ARGS=(harbor_trial_config.environment.type=daytona)
+    ;;
+  modal)
+    : "${MODAL_TOKEN_ID:?$KEY_FILE must set MODAL_TOKEN_ID}"
+    : "${MODAL_TOKEN_SECRET:?$KEY_FILE must set MODAL_TOKEN_SECRET}"
+    SANDBOX_ARGS=(harbor_trial_config.environment.type=modal)
+    ;;
+  ray)
+    # Harbor builds the environment from import_path, ahead of type.
+    SANDBOX_ARGS=(
+      harbor_trial_config.environment.import_path=skyrl.integration.ray_sandbox.harbor_env:RaySandboxEnvironment
+      harbor_trial_config.environment.kwargs.image="$RAY_SANDBOX_IMAGE"
+      harbor_trial_config.environment.kwargs.reserve_cpus="$RAY_SANDBOX_CPUS"
+    )
+    ;;
+esac
 
 # SkyRL reads the W&B key from the environment only.
 if [[ -z "${WANDB_API_KEY:-}" && -f "$WANDB_KEY_FILE" ]]; then
@@ -270,24 +299,27 @@ else
 fi
 
 #-----------------------
-# Ray: a fresh local cluster for this run
+# Ray: a fresh local cluster for this run, unless RAY_ADDRESS names one to join
 #-----------------------
-# A workspace may already run a Ray cluster of another version, and export settings
-# (resource overrides, event export) that a local one can't use. Start clean.
-export RAY_ADDRESS=local
-if [[ -n "${RAY_OVERRIDE_RESOURCES:-}" ]]; then
-  RAY_OVERRIDE_RESOURCES="$(python3 -c '
+# RAY_ADDRESS=auto joins the running cluster, so Ray sandboxes can run on its other nodes.
+export RAY_ADDRESS="${RAY_ADDRESS:-local}"
+if [[ "$RAY_ADDRESS" == local ]]; then
+  # A workspace may already run a Ray cluster of another version, and export settings
+  # (resource overrides, event export) that a local one can't use. Start clean.
+  if [[ -n "${RAY_OVERRIDE_RESOURCES:-}" ]]; then
+    RAY_OVERRIDE_RESOURCES="$(python3 -c '
 import json, os
 resources = json.loads(os.environ["RAY_OVERRIDE_RESOURCES"])
 resources.pop("object_store_memory", None)
 print(json.dumps(resources))')"
-  export RAY_OVERRIDE_RESOURCES
+    export RAY_OVERRIDE_RESOURCES
+  fi
+  export RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=$((32 * 1024 * 1024 * 1024))
+  export RAY_enable_ray_event=0
+  export RAY_task_events_report_interval_ms=0
+  unset RAY_enable_core_worker_ray_event_to_aggregator
+  unset RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_MAX_RETRIES
 fi
-export RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=$((32 * 1024 * 1024 * 1024))
-export RAY_enable_ray_event=0
-export RAY_task_events_report_interval_ms=0
-unset RAY_enable_core_worker_ray_event_to_aggregator
-unset RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_MAX_RETRIES
 
 echo "==> run $RUN_NAME in $RUN_DIR"
 
@@ -310,7 +342,7 @@ uv run --isolated --extra "$STRATEGY" "${EXTRAS[@]}" -m "$ENTRYPOINT" \
   trainer.hf_save_interval="$EXPORT_INTERVAL" \
   trainer.resume_mode=latest \
   harbor_trial_config.trials_dir="$RUN_DIR/trials" \
-  harbor_trial_config.environment.type="$SANDBOX" \
+  "${SANDBOX_ARGS[@]}" \
   harbor_trial_config.environment.override_cpus="$SANDBOX_CPUS" \
   harbor_trial_config.environment.override_memory_mb="$SANDBOX_MEMORY_MB" \
   harbor_trial_config.environment.override_storage_mb="$SANDBOX_STORAGE_MB" \
