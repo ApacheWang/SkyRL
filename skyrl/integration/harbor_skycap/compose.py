@@ -19,11 +19,12 @@ rest the model sampled.
 The masking policy is the sibling's, from ``harbor/masking.py``: an instance
 with a failed rollout is masked whole, and so is one where at least
 ``timeout_mask_instance_fraction`` of its rollouts timed out; below that, the
-timed-out rollouts mask only themselves. A trial that hit the context limit
-trains with its reward unless overlong filtering is on. In eval
-(``mask_groups=False``) there is no group baseline to protect, so a trial that
-timed out or failed scores 0 on its own and the other trials of its instance
-keep their rewards.
+timed-out rollouts mask only themselves. With ``train_timeouts`` a timed-out
+rollout masks nothing and trains at reward 0, as does one whose verifier timed
+out. A trial that hit the context limit trains with its reward unless overlong
+filtering is on. In eval (``mask_groups=False``) there is no group baseline to
+protect, so a trial that timed out or failed scores 0 on its own and the other
+trials of its instance keep their rewards.
 
 With ``include_images``, each row carries its path's ``pixel_values`` and ``image_grid_thw``, its images in
 placeholder order. A row without images (a masked rollout's placeholder) carries zero-row tensors, as the
@@ -71,7 +72,7 @@ class TrialOutcome:
     trajectory_id: TrajectoryID
     samples: List[Sample] = field(default_factory=list)
     reward: float = 0.0
-    # One of: "complete", "context_length", "agent_timeout", "error".
+    # One of: "complete", "context_length", "agent_timeout", "verifier_timeout", "error".
     stop_reason: str = "complete"
     e2e_time: Optional[float] = None
     # Model calls whose prompt skycap had to render instead of extending the previous tokens:
@@ -79,6 +80,8 @@ class TrialOutcome:
     unbridged_calls: int = 0
     # R3: the trial finished, but a trained path lacked routed experts.
     missing_routes: bool = False
+    # What the agent reported under ``generator.require_submission``; None when it wasn't asked.
+    submitted: Optional[bool] = None
 
 
 @dataclass
@@ -136,6 +139,7 @@ def compose(
     overlong_filtering: bool,
     mask_groups: bool = True,
     timeout_mask_instance_fraction: float = TIMEOUT_MASK_INSTANCE_FRACTION,
+    train_timeouts: bool = False,
     top_k: int = -1,
     sample_support: bool = False,
     routed_experts: bool = False,
@@ -145,7 +149,7 @@ def compose(
 
     ``mask_groups`` applies ``harbor/masking.py``'s rule (the module docstring above); eval turns it off and
     scores each failed trial 0 alone.
-    ``timeout_mask_instance_fraction`` is ``generator.timeout_mask_instance_fraction``.
+    ``timeout_mask_instance_fraction`` and ``train_timeouts`` are the ``generator`` settings of the same names.
     ``sample_support`` says the engine returns sampler support, so a batch with nothing to train
     still carries (empty) support rows, as every other batch will. ``routed_experts`` says the same
     of routes (R3); every trained row must then have them. ``include_images`` adds each row's vision features.
@@ -154,6 +158,7 @@ def compose(
         [(o.trajectory_id.instance_id, o.stop_reason) for o in outcomes],
         timeout_mask_instance_fraction,
         mask_groups=mask_groups,
+        train_timeouts=train_timeouts,
     )
 
     groups: List[List[_Row]] = []
@@ -319,6 +324,10 @@ def _metrics(
             o.stop_reason == "context_length" for o in trained
         )
     metrics.update({f"generate/skycap/{name}": count for name, count in masking_counts.items()})
+    metrics["generate/skycap/num_verifier_timeout_trajectories"] = sum(
+        o.stop_reason == "verifier_timeout" for o in outcomes
+    )
+    metrics["generate/skycap/num_unsubmitted_trajectories"] = sum(o.submitted is False for o in outcomes)
     # Which trajectories to open in the viewer: each forks at its first unbridged call.
     metrics["generate/skycap/num_unbridged_trajectories"] = sum(o.unbridged_calls > 0 for o in outcomes)
     metrics["generate/skycap/num_unbridged_calls"] = sum(o.unbridged_calls for o in outcomes)
