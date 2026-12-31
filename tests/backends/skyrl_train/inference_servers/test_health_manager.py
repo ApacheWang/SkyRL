@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 from typing import List
 
@@ -206,6 +207,87 @@ async def test_restored_group_that_died_before_its_sync_is_not_registered():
     assert "http://b:9000" not in client.server_urls
     assert manager.num_failures == 2
     wait_restores(manager)
+
+
+class _SignalingLock:
+    """A lock that sets ``contended`` when an acquire finds it held."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self):
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+
+@pytest.mark.asyncio
+async def test_pre_weight_sync_waits_for_the_poll_in_flight():
+    """Tests that ``pre_weight_sync`` waits for a background poll in flight before probing.
+
+    vLLM shares one in-flight probe per engine, so probing during the poll would count the same window twice.
+    """
+    manager, _, _, _, _ = make_manager({}, max_failures_to_handle=5, server_poll_interval_s=60)
+    probing, release, probes = threading.Event(), threading.Event(), []
+
+    def probe(url):
+        probes.append(url)
+        probing.set()
+        release.wait(timeout=10)
+        # Only the first probe of b:8000 times out: the window of the poll in flight.
+        slow = url == "http://b:8000" and probes.count(url) == 1
+        return HealthResult(ServerHealth.UNHEALTHY, "probe_timeout") if slow else HEALTHY
+
+    manager._probe = probe
+    manager._poll_lock = poll_lock = _SignalingLock()
+    background = threading.Thread(target=manager.run)
+    background.start()
+    try:
+        assert probing.wait(timeout=10)
+        sync = asyncio.ensure_future(manager.pre_weight_sync())
+        contended = await asyncio.to_thread(poll_lock.contended.wait, 10)
+        assert contended, "pre_weight_sync did not find the poll in flight"
+        await asyncio.sleep(0.1)
+        assert not sync.done(), "pre_weight_sync did not wait for the poll in flight"
+        release.set()
+        await sync
+    finally:
+        release.set()
+        manager.stop()
+        background.join(timeout=10)
+    assert len(probes) == 8, "pre_weight_sync did not probe after the poll in flight"
+    assert manager.group_states() == ["active", "active"]
+
+
+def test_stop_shuts_down_a_replacement_still_starting(monkeypatch):
+    """Tests that ``stop()`` shuts down a replacement whose servers are still starting, instead of registering it."""
+    from skyrl.backends.skyrl_train.inference_servers import health_manager
+
+    manager, groups, _, _, _ = make_manager({"http://b:8000": HealthResult(ServerHealth.UNHEALTHY, "engine_dead")})
+    loading = threading.Event()
+
+    class LoadingGroup(FakeGroup):
+        def start(self, blocking: bool = True):
+            return ["server-ref"]
+
+    def wait(refs, num_returns, timeout):
+        loading.set()
+        time.sleep(0.05)
+        return [], refs
+
+    monkeypatch.setattr(health_manager.ray, "wait", wait)
+    replacement = LoadingGroup(["http://b:9000", "http://b:9001"])
+    groups[1].recreate = lambda **_: replacement
+    poll(manager)
+    assert loading.wait(timeout=10)
+    manager.stop()
+    assert replacement.shut_down
+    assert manager.num_failures == 1, "a stopped restore is not a failure"
+    assert manager.group_states()[1] == "restoring"
 
 
 def test_replacement_that_fails_to_start_is_retried():
@@ -479,19 +561,23 @@ class _SyncManager:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out",
+    "backend, weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out",
     [
-        pytest.param(None, False, 0.0, 0.3, True, id="default-budget"),
-        pytest.param(None, True, 0.0, 0.3, False, id="replacement-catching-up-is-not-bounded"),
-        pytest.param(None, True, 0.3, 0.0, True, id="server-update-is-bounded"),
-        pytest.param(3600.0, False, 0.0, 0.3, False, id="user-timeout-is-used-instead"),
+        pytest.param("nccl", None, False, 0.0, 0.3, True, id="default-budget"),
+        pytest.param("delta", None, True, 0.0, 0.3, False, id="delta-replacement-catching-up-is-not-bounded"),
+        pytest.param("nccl", None, True, 0.0, 0.3, True, id="nccl-replacement-sync-is-bounded"),
+        pytest.param("nccl", None, True, 0.3, 0.0, True, id="server-update-is-bounded"),
+        pytest.param("nccl", 3600.0, False, 0.0, 0.3, False, id="user-timeout-is-used-instead"),
     ],
 )
 async def test_weight_sync_budget(
-    monkeypatch, weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out
+    monkeypatch, backend, weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out
 ):
-    """Without trainer.weight_sync_timeout_s a hung sync fails the run instead of blocking it, except
-    for the sync in which a replacement joins, which may first replay many weight versions."""
+    """Tests that without trainer.weight_sync_timeout_s a hung sync fails the run instead of blocking it.
+
+    The exception is the sync in which a replacement joins on the delta backend, which may first replay many
+    weight versions.
+    """
     from skyrl.backends.skyrl_train.inference_servers import health_manager
     from skyrl.train.trainer import RayPPOTrainer
     from skyrl.train.utils.deadline import WeightSyncTimeoutError
@@ -502,7 +588,10 @@ async def test_weight_sync_budget(
         await asyncio.sleep(sync_delay_s)
 
     trainer = object.__new__(RayPPOTrainer)
-    trainer.cfg = SimpleNamespace(trainer=SimpleNamespace(weight_sync_timeout_s=weight_sync_timeout_s))
+    trainer.cfg = SimpleNamespace(
+        trainer=SimpleNamespace(weight_sync_timeout_s=weight_sync_timeout_s),
+        generator=SimpleNamespace(inference_engine=SimpleNamespace(weight_sync_backend=backend)),
+    )
     trainer.global_step = 1
     trainer.dispatch = SimpleNamespace(save_weights_for_sampler=slow_sync)
     trainer.server_health_manager = _SyncManager(replacement_joins, pre_delay_s)
